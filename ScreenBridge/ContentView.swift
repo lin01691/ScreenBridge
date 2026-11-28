@@ -759,8 +759,9 @@ struct ContentView: View {
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        .onChange(of: panelOpen) { _, open in
+        .onChange(of: panelOpen) { newValue in
             // 工具栏自动隐藏：展开后 6 秒没人动就收起来
+            let open = newValue
             guard open else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
                 if panelOpen { withAnimation(.easeOut(duration: 0.22)) { panelOpen = false } }
