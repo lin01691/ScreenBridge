@@ -184,7 +184,7 @@ final class TouchCatcher: UIView {
             model.pointer(.move, at: n)
 
         case .trackpad:
-            let r = videoRect
+            let r = videoArea
             let gain: CGFloat = 1.8
             var c = model.cursor
             c.x += d.x / max(r.width, 1) * gain
@@ -224,13 +224,13 @@ final class TouchCatcher: UIView {
         scrolling = false
     }
 
-    private var videoRect: CGRect {
+    private var videoArea: CGRect {
         guard let model else { return bounds }
         return videoRect(for: bounds.size, video: model.player.videoSize)
     }
 
     private func normalize(_ p: CGPoint) -> CGPoint {
-        let r = videoRect
+        let r = videoArea
         let x = (p.x - r.minX) / max(r.width, 1)
         let y = (p.y - r.minY) / max(r.height, 1)
         return CGPoint(x: min(max(x, 0.002), 0.998), y: min(max(y, 0.002), 0.998))
