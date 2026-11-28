@@ -26,6 +26,9 @@ final class StreamModel: ObservableObject {
 
     private var frames = 0
     private var lastTick = Date()
+    private var cfgWidth = 0
+    private var cfgHeight = 0
+    private var cfgBytes: [UInt8] = []
 
     init() {
         receiver.delegate = self
@@ -76,6 +79,15 @@ final class StreamModel: ObservableObject {
 extension StreamModel: StreamReceiverDelegate {
     func receiver(_ r: StreamReceiver, didReceiveConfig width: Int, height: Int, spspps: [UInt8]) {
         DispatchQueue.main.async {
+            // 电脑端会周期性补发参数包，参数没变就不要重建解码器，避免闪屏
+            if self.connected && self.cfgWidth == width && self.cfgHeight == height
+                && self.cfgBytes == spspps {
+                self.message = "已连接 \(width)×\(height)"
+                return
+            }
+            self.cfgWidth = width
+            self.cfgHeight = height
+            self.cfgBytes = spspps
             self.player.configure(width: width, height: height, spspps: spspps)
             self.connected = true
             self.message = "已连接 \(width)×\(height)"
