@@ -41,8 +41,10 @@ final class StreamReceiver {
         addr.sin_port = CFSwapInt16HostToBig(port)
         addr.sin_addr.s_addr = INADDR_ANY
 
-        let bindResult = withUnsafePointer(to: &addr) {
-            bind(fd, UnsafePointer<sockaddr>($0), socklen_t(MemoryLayout<sockaddr_in>.size))
+        let bindResult = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
         guard bindResult == 0 else { throw NSError(domain: "sb", code: 2) }
 
@@ -157,9 +159,12 @@ final class StreamReceiver {
         addr.sin_addr.s_addr = inet_addr(peerHost)
 
         _ = pkt.withUnsafeBytes { raw in
-            sendto(fd, raw.baseAddress, raw.count, 0,
-                   UnsafePointer<sockaddr>(OpaquePointer(&addr)),
-                   socklen_t(MemoryLayout<sockaddr_in>.size))
+            withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
         }
     }
 
