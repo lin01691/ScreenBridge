@@ -4,7 +4,8 @@ import VideoToolbox
 import CoreMedia
 
 final class H264Player {
-    let displayLayer = AVSampleBufferDisplayLayer()
+    /// 真正挂到屏幕上的那一层（由 VideoSurface 在创建视图时注入）
+    private(set) var displayLayer = AVSampleBufferDisplayLayer()
 
     private var format: CMVideoFormatDescription?
     private var pts: Int64 = 0
@@ -12,6 +13,16 @@ final class H264Player {
 
     init() {
         displayLayer.videoGravity = .resizeAspect
+    }
+
+    /// 视图层创建后调用：把解码输出接到界面上的真实图层
+    func attach(layer: AVSampleBufferDisplayLayer) {
+        layer.videoGravity = .resizeAspect
+        layer.flush()
+        displayLayer = layer
+        if format != nil {
+            layer.flush()
+        }
     }
 
     /// 按 00 00 01 / 00 00 00 01 起始码切分出每个 NAL 的位置与起始码长度
