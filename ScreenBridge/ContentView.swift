@@ -5,7 +5,8 @@ import UIKit
 
 enum InputMode: String, CaseIterable, Identifiable {
     case touch = "触控"
-    case trackpad = "鼠标"
+    case trackpad = "指针"
+    case game = "游戏"
     var id: String { rawValue }
 }
 
@@ -20,6 +21,9 @@ final class StreamModel: ObservableObject {
     @Published var fps: Double = 0
     @Published var message = "输入电脑 IP 后连接"
     @Published var hostIP = ""
+    @Published var zoom: CGFloat = 1        // 屏幕缩放倍数（本地放大，不发给电脑）
+    @Published var zoomOffset: CGSize = .zero
+    @Published var hasVideo = false         // 收到第一帧之前用"连接中"占位，避免黑屏闪烁
 
     let player = H264Player()
     let receiver = StreamReceiver()
@@ -29,35 +33,130 @@ final class StreamModel: ObservableObject {
     private var cfgWidth = 0
     private var cfgHeight = 0
     private var cfgBytes: [UInt8] = []
+    private var heartbeat: Timer?
+    private var lastFrameAt = Date()
+    private var lastResyncAt = Date.distantPast
+
+    private static let savedIPKey = "ScreenBridge.hostIP"
 
     init() {
         receiver.delegate = self
         UIApplication.shared.isIdleTimerDisabled = true
+        // 记住上次连过的电脑，下次启动直接连
+        hostIP = UserDefaults.standard.string(forKey: StreamModel.savedIPKey) ?? ""
     }
 
     func connect(ip: String) {
         let trimmed = ip.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
         hostIP = trimmed
+        UserDefaults.standard.set(trimmed, forKey: StreamModel.savedIPKey)
+        hasVideo = false
         receiver.configure(host: trimmed, port: 9800)
         do {
             try receiver.start(port: 9800)
             receiver.hello()
-            message = "等待电脑推流…"
+            message = "正在连接 \(trimmed)…"
+            startHeartbeat()
         } catch {
             message = "本地 9800 端口被占用"
         }
     }
 
+    /// 启动时自动连接上次的电脑
+    func autoConnectIfPossible() -> Bool {
+        let saved = UserDefaults.standard.string(forKey: StreamModel.savedIPKey) ?? ""
+        guard !saved.isEmpty else { return false }
+        connect(ip: saved)
+        return true
+    }
+
     func disconnect() {
+        heartbeat?.invalidate()
+        heartbeat = nil
         receiver.stop()
         connected = false
+        hasVideo = false
         message = "已断开"
     }
 
-    func pointer(_ action: PointerAction, at p: CGPoint, pen: Bool = false) {
+    /// 每秒补发一次握手：电脑端重启、丢包、切网络都能自动恢复
+    private func startHeartbeat() {
+        heartbeat?.invalidate()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, !self.hostIP.isEmpty else { return }
+            self.receiver.hello()
+            // 画面卡住自救：2.5 秒没收到帧就清空解码层并重新握手，等电脑端补 I 帧
+            if self.connected, Date().timeIntervalSince(self.lastFrameAt) > 2.5,
+               Date().timeIntervalSince(self.lastResyncAt) > 3 {
+                self.lastResyncAt = Date()
+                self.player.resync()
+                self.hasVideo = false
+                self.message = "画面重连中…"
+            }
+        }
+    }
+
+    func pointer(_ action: PointerAction, at p: CGPoint, pen: Bool = false,
+                 pressure: Float = 0, tiltX: Float = 0, tiltY: Float = 0) {
         receiver.sendInput(type: pen ? 2 : 1, action: action.rawValue, pointerId: 0,
-                           x: Float(p.x), y: Float(p.y))
+                           x: Float(p.x), y: Float(p.y),
+                           pressure: pressure, tiltX: tiltX, tiltY: tiltY)
+    }
+
+    /// 游戏模式：摇杆产生的相对移动（相当于推鼠标）
+    func mouseMoveRelative(dx: CGFloat, dy: CGFloat) {
+        receiver.sendInput(type: 5, action: 1, pointerId: 0, x: Float(dx), y: Float(dy))
+    }
+
+    /// 游戏模式：按一下鼠标左/右键
+    func mouseButton(_ down: Bool, right: Bool = false) {
+        receiver.sendInput(type: 1, action: down ? 0 : 2, pointerId: 0,
+                           x: Float(cursor.x), y: Float(cursor.y),
+                           buttons: right ? 2 : 1)
+    }
+
+    /// 游戏模式：按下/抬起某个按键
+    func key(_ down: Bool, vk: UInt32) {
+        receiver.sendInput(type: 3, action: down ? 0 : 2, pointerId: 0, x: 0, y: 0, vk: vk)
+    }
+
+    /// 双指缩放/平移：只在本地放大画面，不改变电脑分辨率
+    func setZoom(_ z: CGFloat, offset: CGSize, bounds: CGSize, video: CGSize) {
+        let clamped = min(max(z, 1), 6)
+        zoom = clamped
+        if clamped <= 1.02 {
+            zoom = 1
+            zoomOffset = .zero
+        } else {
+            zoomOffset = clampZoomOffset(offset, bounds: bounds, video: video, zoom: clamped)
+        }
+    }
+
+    /// 放大到 6 倍时指针贴边：画面自动平推，把光标拉回视野内（照掌屏/向日葵的边缘跟随）
+    func followCursorIfZoomed(bounds: CGSize, video: CGSize) {
+        guard zoom > 1.02, video.width > 0 else { return }
+        let rect = videoRect(for: bounds, video: video, zoom: zoom, offset: zoomOffset)
+        let cx = rect.minX + cursor.x * rect.width
+        let cy = rect.minY + cursor.y * rect.height
+        let mx = min(bounds.width * 0.16, 80)
+        let my = min(bounds.height * 0.16, 120)
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        if cx < mx { dx = mx - cx } else if cx > bounds.width - mx { dx = (bounds.width - mx) - cx }
+        if cy < my { dy = my - cy } else if cy > bounds.height - my { dy = (bounds.height - my) - cy }
+        if dx == 0 && dy == 0 { return }
+        zoomOffset = clampZoomOffset(CGSize(width: zoomOffset.width + dx,
+                                            height: zoomOffset.height + dy),
+                                     bounds: bounds, video: video, zoom: zoom)
+    }
+
+    func clampZoomOffset(_ o: CGSize, bounds: CGSize, video: CGSize, zoom z: CGFloat) -> CGSize {
+        let base = AVMakeRect(aspectRatio: video, insideRect: CGRect(origin: .zero, size: bounds))
+        let maxX = max(0, (base.width * z - bounds.width) / 2)
+        let maxY = max(0, (base.height * z - bounds.height) / 2)
+        return CGSize(width: min(max(o.width, -maxX), maxX),
+                      height: min(max(o.height, -maxY), maxY))
     }
 
     func scroll(_ dy: Float) {
@@ -88,6 +187,7 @@ extension StreamModel: StreamReceiverDelegate {
             self.cfgWidth = width
             self.cfgHeight = height
             self.cfgBytes = spspps
+            self.hasVideo = false
             self.player.configure(width: width, height: height, spspps: spspps)
             self.connected = true
             self.message = "已连接 \(width)×\(height)"
@@ -96,7 +196,12 @@ extension StreamModel: StreamReceiverDelegate {
 
     func receiver(_ r: StreamReceiver, didReceiveFrame annexB: Data, keyFrame: Bool) {
         DispatchQueue.main.async {
+            self.lastFrameAt = Date()
             self.player.push(annexB: annexB, keyFrame: keyFrame)
+            if !self.hasVideo {
+                self.hasVideo = true
+                self.message = "已连接 \(self.cfgWidth)×\(self.cfgHeight)"
+            }
             self.tick()
         }
     }
@@ -127,13 +232,21 @@ struct VideoSurface: UIViewRepresentable {
 
 // MARK: - 触摸层
 
-func videoRect(for size: CGSize, video: CGSize) -> CGRect {
+func videoRect(for size: CGSize, video: CGSize,
+               zoom: CGFloat = 1, offset: CGSize = .zero) -> CGRect {
     guard video.width > 0, video.height > 0 else { return CGRect(origin: .zero, size: size) }
-    return AVMakeRect(aspectRatio: video, insideRect: CGRect(origin: .zero, size: size))
+    let base = AVMakeRect(aspectRatio: video, insideRect: CGRect(origin: .zero, size: size))
+    guard zoom > 1.0001 else { return base }
+    let w = base.width * zoom
+    let h = base.height * zoom
+    let cx = base.midX + offset.width
+    let cy = base.midY + offset.height
+    return CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
 }
 
 final class TouchCatcher: UIView {
     weak var model: StreamModel?
+    var onTogglePanel: (() -> Void)?
 
     private var lastPoint = CGPoint.zero
     private var startTime: TimeInterval = 0
@@ -141,6 +254,31 @@ final class TouchCatcher: UIView {
     private var scrollRefY: CGFloat = 0
     private var scrolling = false
     private var dragging = false
+
+    // 双指缩放/平移状态
+    private var pinchActive = false
+    private var pinchStartDist: CGFloat = 0
+    private var pinchStartZoom: CGFloat = 1
+    private var pinchStartOffset: CGSize = .zero
+    private var pinchStartMid: CGPoint = .zero
+    private var lastMid: CGPoint = .zero
+    private var pinchBeganAt: TimeInterval = 0
+
+    // 三指下滑唤出/收起工具栏
+    private var threeFinger = false
+    private var threeStartY: CGFloat = 0
+
+    // Apple Pencil 书写状态
+    private var penActive = false
+
+    // 指针模式（触控板）的长按拖动 / 长按右键
+    private var longPressTimer: Timer?
+    private var rightClickTimer: Timer?
+    private var dragArmed = false
+    private var draggingNow = false
+    private var didRightClick = false
+    private var pinchMoved = false
+    private var pinchStartAt: TimeInterval = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -154,9 +292,42 @@ final class TouchCatcher: UIView {
         guard let model else { return }
         let all = event?.allTouches ?? touches
 
+        // Apple Pencil：始终当作数位笔，不做缩放/滚轮等其他手势
+        if let t = touches.first, t.type == .pencil {
+            penActive = true
+            threeFinger = false
+            pinchActive = false
+            scrolling = false
+            let n = normalize(t.location(in: self))
+            model.cursor = n
+            model.pointer(.down, at: n, pen: true,
+                          pressure: pencilPressure(t), tiltX: pencilTiltX(t), tiltY: pencilTiltY(t))
+            return
+        }
+
+        if all.count >= 3 {
+            threeFinger = true
+            pinchActive = false
+            scrolling = false
+            dragging = false
+            threeStartY = touches.first!.location(in: self).y
+            return
+        }
+
         if all.count >= 2 {
-            scrolling = true
-            scrollRefY = touches.first?.location(in: self).y ?? 0
+            // 双指：开始记录缩放/平移基准
+            let pts = all.map { $0.location(in: self) }
+            let mid = CGPoint(x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2)
+            pinchActive = true
+            scrolling = false
+            pinchStartDist = max(hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y), 1)
+            pinchStartZoom = model.zoom
+            pinchStartOffset = model.zoomOffset
+            pinchStartMid = mid
+            lastMid = mid
+            pinchBeganAt = CACurrentMediaTime()
+            pinchMoved = false
+            pinchStartAt = CACurrentMediaTime()
             return
         }
 
@@ -166,15 +337,83 @@ final class TouchCatcher: UIView {
         traveled = 0
         dragging = false
 
+        // 游戏模式：单指交给摇杆/按键，这里只负责双指缩放
+        if model.mode == .game { return }
+
         if model.mode == .touch {
             let n = normalize(p)
             model.cursor = n
             model.pointer(.down, at: n)
         }
+
+        if model.mode == .trackpad {
+            // 指针模式：原地按住 0.9s 变"按住拖动"，按住 2.4s 出右键（跟掌屏/向日葵一致）
+            dragArmed = false
+            draggingNow = false
+            didRightClick = false
+            longPressTimer?.invalidate()
+            rightClickTimer?.invalidate()
+            longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: false) { [weak self] _ in
+                guard let self, let m = self.model else { return }
+                if self.traveled > 8 || self.draggingNow || self.pinchActive { return }
+                self.dragArmed = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                m.mouseButton(true)
+            }
+            rightClickTimer = Timer.scheduledTimer(withTimeInterval: 2.4, repeats: false) { [weak self] _ in
+                guard let self, let m = self.model else { return }
+                if self.traveled > 8 || self.draggingNow || self.pinchActive { return }
+                self.didRightClick = true
+                if self.dragArmed { m.mouseButton(false) }
+                m.mouseButton(true, right: true)
+                m.mouseButton(false, right: true)
+                UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+            }
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let model else { return }
+        if threeFinger { return }
+
+        // Pencil 笔迹：用合并触摸点（coalesced）把系统采样全部发出去，线条才顺滑
+        if let t = touches.first, t.type == .pencil {
+            let samples = event?.coalescedTouches(for: t) ?? [t]
+            for s in samples {
+                let n = normalize(s.location(in: self))
+                model.cursor = n
+                model.pointer(.move, at: n, pen: true,
+                              pressure: pencilPressure(s), tiltX: pencilTiltX(s), tiltY: pencilTiltY(s))
+            }
+            return
+        }
+
+        if pinchActive {
+            let all = (event?.allTouches ?? touches).filter { $0.phase != .ended && $0.phase != .cancelled }
+            guard all.count >= 2 else { return }
+            let pts = all.map { $0.location(in: self) }
+            let mid = CGPoint(x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2)
+            let dist = max(hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y), 1)
+            let ratio = dist / pinchStartDist
+            let delta = CGSize(width: mid.x - pinchStartMid.x, height: mid.y - pinchStartMid.y)
+            if abs(ratio - 1) > 0.06 || abs(delta.width) > 12 || abs(delta.height) > 12 {
+                pinchMoved = true
+            }
+
+            if model.zoom > 1.02 || abs(ratio - 1) > 0.06 {
+                // 捏合优先：缩放围绕双指中心
+                let newZoom = pinchStartZoom * ratio
+                model.setZoom(newZoom, offset: CGSize(width: pinchStartOffset.width + delta.width,
+                                                      height: pinchStartOffset.height + delta.height),
+                              bounds: bounds.size, video: model.player.videoSize)
+            } else {
+                // 两指同向滑动且未缩放：仍然当滚轮用
+                let dy = lastMid.y - mid.y
+                if abs(dy) > 0.5 { model.scroll(Float(dy / 3)) }
+            }
+            lastMid = mid
+            return
+        }
 
         if scrolling {
             if let t = touches.first {
@@ -193,14 +432,21 @@ final class TouchCatcher: UIView {
         lastPoint = p
 
         switch model.mode {
+        case .game:
+            return
+
         case .touch:
             let n = normalize(p)
             model.cursor = n
             model.pointer(.move, at: n)
 
         case .trackpad:
+            // 长按进入"按住"态后开始移动 = 拖动窗口/选中文字
+            if dragArmed && !didRightClick && !draggingNow {
+                draggingNow = true
+            }
             let r = videoArea
-            let gain: CGFloat = 1.8
+            let gain: CGFloat = 2.6     // 手滑一屏宽 ≈ 桌面走 2.6 屏，贴近掌屏/向日葵手感
             var c = model.cursor
             c.x += d.x / max(r.width, 1) * gain
             c.y += d.y / max(r.height, 1) * gain
@@ -208,23 +454,70 @@ final class TouchCatcher: UIView {
             c.y = min(max(c.y, 0.002), 0.998)
             model.cursor = c
             model.pointer(.move, at: c)
+            model.followCursorIfZoomed(bounds: bounds.size, video: model.player.videoSize)
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let model else { return }
+        if penActive {
+            model.pointer(.up, at: model.cursor, pen: true)
+            penActive = false
+            return
+        }
+        if threeFinger {
+            let y = touches.first?.location(in: self).y ?? threeStartY
+            if y - threeStartY > 60 { onTogglePanel?() }
+            threeFinger = false
+            return
+        }
         let remaining = (event?.allTouches ?? touches).filter { $0.phase != .ended && $0.phase != .cancelled }
+
+        if pinchActive {
+            if remaining.isEmpty {
+                pinchActive = false
+                // 双指轻点 = 右键（跟掌屏一致）
+                if !pinchMoved && CACurrentMediaTime() - pinchStartAt < 0.35 {
+                    model.mouseButton(true, right: true)
+                    model.mouseButton(false, right: true)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                // 缩放太小就回弹到原始大小
+                if model.zoom < 1.12 {
+                    withAnimation(.easeOut(duration: 0.2)) { model.setZoom(1, offset: .zero, bounds: bounds.size, video: model.player.videoSize) }
+                }
+            }
+            return
+        }
         if scrolling {
             if remaining.isEmpty { scrolling = false }
             return
         }
 
         switch model.mode {
+        case .game:
+            return
+
         case .touch:
             model.pointer(.up, at: model.cursor)
 
         case .trackpad:
+            longPressTimer?.invalidate()
+            rightClickTimer?.invalidate()
             let dt = CACurrentMediaTime() - startTime
+            if didRightClick {
+                didRightClick = false
+                dragArmed = false
+                draggingNow = false
+                return
+            }
+            if dragArmed {
+                // 长按松开：若没拖过就是一次左键单击，拖过则结束拖动
+                model.mouseButton(false)
+                dragArmed = false
+                draggingNow = false
+                return
+            }
             if traveled < 8 && dt < 0.35 {
                 model.pointer(.down, at: model.cursor)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
@@ -236,12 +529,34 @@ final class TouchCatcher: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         model?.pointer(.cancel, at: model?.cursor ?? .zero)
+        penActive = false
         scrolling = false
+        pinchActive = false
+        longPressTimer?.invalidate()
+        rightClickTimer?.invalidate()
+        if dragArmed { model?.mouseButton(false) }
+        dragArmed = false
+        draggingNow = false
+        didRightClick = false
+    }
+
+    private func pencilPressure(_ t: UITouch) -> Float {
+        let maxForce = max(t.maximumPossibleForce, 1)
+        return Float(min(max(t.force / maxForce, 0), 1))
+    }
+
+    private func pencilTiltX(_ t: UITouch) -> Float {
+        Float(t.azimuthAngle(in: self)) * 57.2958
+    }
+
+    private func pencilTiltY(_ t: UITouch) -> Float {
+        Float(1 - t.altitudeAngle) * 57.2958
     }
 
     private var videoArea: CGRect {
         guard let model else { return bounds }
-        return videoRect(for: bounds.size, video: model.player.videoSize)
+        return videoRect(for: bounds.size, video: model.player.videoSize,
+                         zoom: model.zoom, offset: model.zoomOffset)
     }
 
     private func normalize(_ p: CGPoint) -> CGPoint {
@@ -254,15 +569,18 @@ final class TouchCatcher: UIView {
 
 struct TouchOverlay: UIViewRepresentable {
     let model: StreamModel
+    let onTogglePanel: () -> Void
 
     func makeUIView(context: Context) -> TouchCatcher {
         let v = TouchCatcher()
         v.model = model
+        v.onTogglePanel = onTogglePanel
         return v
     }
 
     func updateUIView(_ uiView: TouchCatcher, context: Context) {
         uiView.model = model
+        uiView.onTogglePanel = onTogglePanel
     }
 }
 
@@ -291,27 +609,131 @@ struct CursorLayer: View {
     }
 }
 
+// MARK: - 游戏模式控制层
+
+struct GameButton: View {
+    let label: String
+    let onDown: () -> Void
+    let onUp: () -> Void
+    @State private var pressed = false
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundColor(.white.opacity(0.9))
+            .frame(width: 64, height: 64)
+            .background(Circle().fill(Color.white.opacity(pressed ? 0.32 : 0.12)))
+            .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if !pressed { pressed = true; onDown() }
+                    }
+                    .onEnded { _ in
+                        if pressed { pressed = false; onUp() }
+                    }
+            )
+    }
+}
+
+struct GamePad: View {
+    let model: StreamModel
+    @State private var stick: CGSize = .zero
+    @State private var stickActive = false
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                // 左摇杆：推鼠标（转视角 / 移动准星）
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.05))
+                    Circle().stroke(Color.white.opacity(0.2), lineWidth: 1)
+                    Circle()
+                        .fill(Color.white.opacity(stickActive ? 0.34 : 0.16))
+                        .frame(width: 54, height: 54)
+                        .offset(x: stick.width, y: stick.height)
+                }
+                .frame(width: 148, height: 148)
+                .position(x: 118, y: geo.size.height - 150)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            stickActive = true
+                            let limit: CGFloat = 44
+                            var d = v.translation
+                            let len = hypot(d.width, d.height)
+                            if len > limit {
+                                d = CGSize(width: d.width / len * limit, height: d.height / len * limit)
+                            }
+                            let delta = CGSize(width: d.width - stick.width, height: d.height - stick.height)
+                            stick = d
+                            model.mouseMoveRelative(dx: delta.width * 0.55, dy: delta.height * 0.55)
+                        }
+                        .onEnded { _ in
+                            stickActive = false
+                            stick = .zero
+                        }
+                )
+
+                // 右侧动作键
+                VStack(spacing: 16) {
+                    HStack(spacing: 16) {
+                        GameButton(label: "左键",
+                                   onDown: { model.mouseButton(true) },
+                                   onUp: { model.mouseButton(false) })
+                        GameButton(label: "右键",
+                                   onDown: { model.mouseButton(true, right: true) },
+                                   onUp: { model.mouseButton(false, right: true) })
+                    }
+                    HStack(spacing: 16) {
+                        GameButton(label: "跳",
+                                   onDown: { model.key(true, vk: 0x20) },
+                                   onUp: { model.key(false, vk: 0x20) })
+                        GameButton(label: "蹲",
+                                   onDown: { model.key(true, vk: 0x10) },
+                                   onUp: { model.key(false, vk: 0x10) })
+                    }
+                }
+                .position(x: geo.size.width - 120, y: geo.size.height - 170)
+            }
+        }
+    }
+}
+
 // MARK: - 主界面
 
 struct ContentView: View {
     @StateObject private var model = StreamModel()
     @State private var panelOpen = false
     @State private var dragY: CGFloat = 0
-    @State private var setupVisible = true
+    @State private var setupVisible = false
     @State private var ipInput = ""
 
     var body: some View {
         GeometryReader { geo in
-            let vRect = videoRect(for: geo.size, video: model.player.videoSize)
+            let vRect = videoRect(for: geo.size, video: model.player.videoSize,
+                                  zoom: model.zoom, offset: model.zoomOffset)
 
             ZStack {
                 Color.black
 
                 VideoSurface(player: model.player)
-                TouchOverlay(model: model)
+                    .frame(width: vRect.width, height: vRect.height)
+                    .position(x: vRect.midX, y: vRect.midY)
+                TouchOverlay(model: model) {
+                    withAnimation(.easeOut(duration: 0.22)) { panelOpen.toggle() }
+                }
+
+                if model.mode == .game {
+                    GamePad(model: model)
+                }
 
                 if model.mode == .trackpad {
                     CursorLayer(cursor: model.cursor, rect: vRect)
+                }
+
+                if !model.hasVideo {
+                    connectingPlaceholder
                 }
 
                 VStack(spacing: 0) {
@@ -337,27 +759,69 @@ struct ContentView: View {
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .onChange(of: panelOpen) { _, open in
+            // 工具栏自动隐藏：展开后 6 秒没人动就收起来
+            guard open else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                if panelOpen { withAnimation(.easeOut(duration: 0.22)) { panelOpen = false } }
+            }
+        }
+        .onAppear {
+            guard !model.connected, !model.hasVideo else { return }
+            ipInput = model.hostIP
+            if !model.autoConnectIfPossible() {
+                withAnimation(.easeOut(duration: 0.2)) { setupVisible = true }
+            }
+        }
     }
 
-    // 顶部手势热区：避开系统通知中心识别带
+    /// 首帧到达之前的占位：深色底 + 转圈 + 状态文字，替代黑屏
+    private var connectingPlaceholder: some View {
+        VStack(spacing: 16) {
+            ProgressView()
+                .progressViewStyle(.circular)
+                .tint(.white.opacity(0.8))
+                .scaleEffect(1.2)
+            Text(model.message)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundColor(.white.opacity(0.62))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            LinearGradient(colors: [Color(white: 0.09), Color(white: 0.05)],
+                           startPoint: .top, endPoint: .bottom)
+        )
+        .allowsHitTesting(false)
+    }
+
+    // 顶部手势热区：下移到系统通知中心识别带之外，并在顶部显示一条细提示条
     private var hotZone: some View {
-        Color.white.opacity(0.001)
-            .frame(height: 24)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 2)
-                    .onChanged { v in
-                        if v.translation.height > 0 {
-                            dragY = min(v.translation.height, 96)
-                        }
+        ZStack(alignment: .top) {
+            Color.white.opacity(0.001)
+            if !panelOpen {
+                Capsule()
+                    .fill(Color.white.opacity(0.22))
+                    .frame(width: 56, height: 4)
+                    .padding(.top, 6)
+            }
+        }
+        .frame(height: 46)
+        .padding(.top, 26)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { v in
+                    if v.translation.height > 0 {
+                        dragY = min(v.translation.height, 96)
                     }
-                    .onEnded { v in
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            panelOpen = v.translation.height > 26
-                            dragY = 0
-                        }
+                }
+                .onEnded { v in
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        panelOpen = v.translation.height > 26
+                        dragY = 0
                     }
-            )
+                }
+        )
     }
 
     private var controlPanel: some View {
@@ -396,6 +860,7 @@ struct ContentView: View {
                 panelButton(icon: "keyboard", title: "键盘") {}
                 panelButton(icon: "wand.and.stars", title: "画质") {}
                 panelButton(icon: "gear", title: "设置") {
+                    ipInput = model.hostIP
                     withAnimation { setupVisible = true }
                 }
             }
