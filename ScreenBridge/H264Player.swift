@@ -14,25 +14,43 @@ final class H264Player {
         displayLayer.videoGravity = .resizeAspect
     }
 
+    /// 按 00 00 01 / 00 00 00 01 起始码切分出每个 NAL 的位置与起始码长度
+    private static func scanNALs(_ bytes: [UInt8]) -> ([Int], [Int]) {
+        var starts: [Int] = []
+        var scLens: [Int] = []
+        var i = 0
+        while i + 3 <= bytes.count {
+            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                starts.append(i)
+                scLens.append(3)
+                i += 3
+            } else if i + 4 <= bytes.count && bytes[i] == 0 && bytes[i + 1] == 0
+                        && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                starts.append(i)
+                scLens.append(4)
+                i += 4
+            } else {
+                i += 1
+            }
+        }
+        return (starts, scLens)
+    }
+
     func configure(width: Int, height: Int, spspps: [UInt8]) {
         var sps: [UInt8] = []
         var pps: [UInt8] = []
 
-        var i = 0
-        let bytes = spspps
-        while i + 3 < bytes.count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
-                let type = bytes[i + 3] & 0x1F
-                var j = i + 3
-                while j + 3 < bytes.count && !(bytes[j] == 0 && bytes[j + 1] == 0 && bytes[j + 2] == 1) {
-                    j += 1
-                }
-                let nal = Array(bytes[(i + 3)..<j])
-                if type == 7 { sps = nal }
-                if type == 8 { pps = nal }
-                i = j
-            } else {
-                i += 1
+        let (starts, scLens) = H264Player.scanNALs(spspps)
+        for (idx, start) in starts.enumerated() {
+            let begin = start + scLens[idx]
+            let end = idx + 1 < starts.count ? starts[idx + 1] : spspps.count
+            guard end > begin else { continue }
+            let nal = Array(spspps[begin..<end])
+            guard let head = nal.first else { continue }
+            switch head & 0x1F {
+            case 7: sps = nal
+            case 8: pps = nal
+            default: break
             }
         }
         guard !sps.isEmpty, !pps.isEmpty else { return }
@@ -42,13 +60,16 @@ final class H264Player {
             pps.withUnsafeBufferPointer { pp in
                 var pointers: [UnsafePointer<UInt8>] = [sp.baseAddress!, pp.baseAddress!]
                 var sizes: [Int] = [sps.count, pps.count]
-                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                let st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
                     allocator: nil,
                     parameterSetCount: 2,
                     parameterSetPointers: &pointers,
                     parameterSetSizes: &sizes,
                     nalUnitHeaderLength: 4,
                     formatDescriptionOut: &desc)
+                if st != noErr {
+                    print("ScreenBridge: 创建 H.264 格式描述失败 \(st)")
+                }
             }
         }
         format = desc
@@ -59,33 +80,21 @@ final class H264Player {
     func push(annexB: Data, keyFrame: Bool) {
         guard let format else { return }
 
-        var avcc = Data()
-        avcc.reserveCapacity(annexB.count)
         let bytes = [UInt8](annexB)
+        let (starts, scLens) = H264Player.scanNALs(bytes)
+        guard !starts.isEmpty else { return }
 
-        var i = 0
-        while i + 4 < bytes.count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
-                var j = i + 3
-                while j + 3 < bytes.count {
-                    if bytes[j] == 0 && bytes[j + 1] == 0 {
-                        if bytes[j + 2] == 1 { break }
-                        if bytes[j + 2] == 0 && bytes[j + 3] == 1 { break }
-                    }
-                    j += 1
-                }
-                let end = min(j, bytes.count)
-                let type = bytes[i + 3] & 0x1F
-                if type != 7 && type != 8 {
-                    let body = bytes[(i + 3)..<end]
-                    var len = UInt32(body.count).bigEndian
-                    withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
-                    avcc.append(contentsOf: body)
-                }
-                i = end
-            } else {
-                i += 1
-            }
+        var avcc = Data()
+        avcc.reserveCapacity(bytes.count)
+        for (idx, start) in starts.enumerated() {
+            let begin = start + scLens[idx]
+            let end = idx + 1 < starts.count ? starts[idx + 1] : bytes.count
+            guard end > begin else { continue }
+            let head = bytes[begin] & 0x1F
+            if head == 7 || head == 8 { continue }   // SPS/PPS 已在 format 里
+            var len = UInt32(end - begin).bigEndian
+            withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
+            avcc.append(contentsOf: bytes[begin..<end])
         }
         guard !avcc.isEmpty else { return }
 
