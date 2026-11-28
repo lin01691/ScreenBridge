@@ -168,6 +168,30 @@ final class StreamReceiver {
         }
     }
 
+    /// iPad 软键盘打的字：以 type=5 文本包发到电脑端，由电脑端按 Unicode 直接敲进编辑框
+    func sendText(_ text: String) {
+        guard fd >= 0, !peerHost.isEmpty, !text.isEmpty else { return }
+        guard let data = text.data(using: .utf8) else { return }
+
+        var pkt = Data([0x42, 0x53, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00])
+        pkt.append(data)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = CFSwapInt16HostToBig(peerPort)
+        addr.sin_addr.s_addr = inet_addr(peerHost)
+
+        _ = pkt.withUnsafeBytes { raw in
+            withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
     /// 连接握手：发一个空输入包，让电脑端记住本机地址
     func hello() {
         sendInput(type: 1, action: 3, pointerId: 0, x: 0, y: 0)
