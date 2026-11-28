@@ -2,6 +2,7 @@
 import AVFoundation
 import VideoToolbox
 import CoreMedia
+import CoreFoundation
 
 final class H264Player {
     /// 真正挂到屏幕上的那一层（由 VideoSurface 在创建视图时注入）
@@ -88,6 +89,12 @@ final class H264Player {
         displayLayer.flush()
     }
 
+    /// 解码层卡住时清空重来，等下一个 I 帧恢复
+    func resync() {
+        displayLayer.flush()
+        pts = 0
+    }
+
     func push(annexB: Data, keyFrame: Bool) {
         guard let format else { return }
 
@@ -147,8 +154,18 @@ final class H264Player {
             sampleBufferOut: &sampleBuffer)
         guard ss == noErr, let sampleBuffer else { return }
 
-        if displayLayer.status == .failed {
+        // 低延迟关键：要求立刻上屏，不要让显示层按 PTS 排队等待
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(arr) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
+            pts = 0
         }
         displayLayer.enqueue(sampleBuffer)
     }
