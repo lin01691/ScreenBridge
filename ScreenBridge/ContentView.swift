@@ -110,12 +110,15 @@ final class VideoUIView: UIView {
 }
 
 struct VideoSurface: UIViewRepresentable {
-    let layer: AVSampleBufferDisplayLayer
+    let player: H264Player
 
     func makeUIView(context: Context) -> VideoUIView {
         let v = VideoUIView()
         v.backgroundColor = .black
         v.displayLayer.videoGravity = .resizeAspect
+        // 关键：把播放器绑定到界面上真实存在的这一层，
+        // 否则解码帧会进入一个从未挂到屏幕上的图形层，画面永远纯黑。
+        player.attach(layer: v.displayLayer)
         return v
     }
 
@@ -304,7 +307,7 @@ struct ContentView: View {
             ZStack {
                 Color.black
 
-                VideoSurface(layer: model.player.displayLayer)
+                VideoSurface(player: model.player)
                 TouchOverlay(model: model)
 
                 if model.mode == .trackpad {
