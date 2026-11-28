@@ -121,6 +121,24 @@ final class StreamModel: ObservableObject {
         receiver.sendInput(type: 3, action: down ? 0 : 2, pointerId: 0, x: 0, y: 0, vk: vk)
     }
 
+    /// 发一次完整的按键（按下+抬起）
+    func keyTap(vk: UInt32) {
+        key(true, vk: vk)
+        key(false, vk: vk)
+    }
+
+    /// 回桌面：Win + D
+    func showDesktop() {
+        key(true, vk: 0x5B)     // VK_LWIN
+        keyTap(vk: 0x44)        // D
+        key(false, vk: 0x5B)
+    }
+
+    /// iPad 软键盘输入的文本直接送到 Windows 编辑框（支持中文）
+    func sendText(_ text: String) {
+        receiver.sendText(text)
+    }
+
     /// 双指缩放/平移：只在本地放大画面，不改变电脑分辨率
     func setZoom(_ z: CGFloat, offset: CGSize, bounds: CGSize, video: CGSize) {
         let clamped = min(max(z, 1), 6)
@@ -271,6 +289,12 @@ final class TouchCatcher: UIView {
     // Apple Pencil 书写状态
     private var penActive = false
 
+    // 触控模式的"点一下"判定：按下点 + 抖动闸门 + 长按右键
+    private var touchDownPoint = CGPoint.zero
+    private var touchMovedEnough = false
+    private var touchLongPressTimer: Timer?
+    private var touchRightClicked = false
+
     // 指针模式（触控板）的长按拖动 / 长按右键
     private var longPressTimer: Timer?
     private var rightClickTimer: Timer?
@@ -341,6 +365,20 @@ final class TouchCatcher: UIView {
         if model.mode == .game { return }
 
         if model.mode == .touch {
+            touchDownPoint = p
+            touchMovedEnough = false
+            touchRightClicked = false
+            touchLongPressTimer?.invalidate()
+            // 按住不动 0.7 秒 = 右键菜单（跟 iPad 上长按呼出菜单一致）
+            touchLongPressTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
+                guard let self, let m = self.model else { return }
+                if self.touchMovedEnough || self.touchRightClicked { return }
+                self.touchRightClicked = true
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                m.pointer(.up, at: self.normalize(self.touchDownPoint))
+                m.mouseButton(true, right: true)
+                m.mouseButton(false, right: true)
+            }
             let n = normalize(p)
             model.cursor = n
             model.pointer(.down, at: n)
@@ -436,6 +474,14 @@ final class TouchCatcher: UIView {
             return
 
         case .touch:
+            // 手指抖动不该被当成拖动：走出 8pt 死区之前一律不发移动，
+            // 这样"点一下"和"双击"落点完全一致，Windows 才会认成双击。
+            if !touchMovedEnough {
+                let dist = hypot(p.x - touchDownPoint.x, p.y - touchDownPoint.y)
+                if dist < 8 { return }
+                touchMovedEnough = true
+                touchLongPressTimer?.invalidate()
+            }
             let n = normalize(p)
             model.cursor = n
             model.pointer(.move, at: n)
@@ -499,7 +545,14 @@ final class TouchCatcher: UIView {
             return
 
         case .touch:
-            model.pointer(.up, at: model.cursor)
+            touchLongPressTimer?.invalidate()
+            if touchRightClicked {
+                touchRightClicked = false
+                return
+            }
+            // 抬手时用"按下点"的坐标，保证按下/抬起是同一像素（双击才能命中）
+            model.pointer(.up, at: touchMovedEnough ? model.cursor : normalize(touchDownPoint))
+            touchMovedEnough = false
 
         case .trackpad:
             longPressTimer?.invalidate()
@@ -534,6 +587,9 @@ final class TouchCatcher: UIView {
         pinchActive = false
         longPressTimer?.invalidate()
         rightClickTimer?.invalidate()
+        touchLongPressTimer?.invalidate()
+        touchMovedEnough = false
+        touchRightClicked = false
         if dragArmed { model?.mouseButton(false) }
         dragArmed = false
         draggingNow = false
@@ -700,6 +756,63 @@ struct GamePad: View {
     }
 }
 
+// MARK: - 软键盘
+
+final class KeyField: UITextField {
+    var onText: ((String) -> Void)?
+    var onDelete: (() -> Void)?
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    // 键盘打的字不留在输入框里，而是立刻发到电脑端
+    override func insertText(_ text: String) {
+        onText?(text)
+    }
+
+    override func deleteBackward() {
+        onDelete?()
+    }
+
+    override func caretRect(for position: UITextPosition) -> CGRect { .zero }
+}
+
+struct HiddenKeyboard: UIViewRepresentable {
+    @Binding var active: Bool
+    let onText: (String) -> Void
+    let onDelete: () -> Void
+
+    func makeUIView(context: Context) -> KeyField {
+        let f = KeyField(frame: .zero)
+        f.onText = onText
+        f.onDelete = onDelete
+        f.textColor = .clear
+        f.tintColor = .clear
+        f.backgroundColor = .clear
+        f.autocorrectionType = .no
+        f.autocapitalizationType = .none
+        f.smartQuotesType = .no
+        f.smartDashesType = .no
+        f.spellCheckingType = .no
+        f.keyboardAppearance = .dark
+        f.returnKeyType = .default
+        f.inputAssistantItem.leadingBarButtonGroups = []
+        f.inputAssistantItem.trailingBarButtonGroups = []
+        return f
+    }
+
+    func updateUIView(_ v: KeyField, context: Context) {
+        v.onText = onText
+        v.onDelete = onDelete
+        if active {
+            if !v.isFirstResponder {
+                DispatchQueue.main.async { v.becomeFirstResponder() }
+            }
+        } else if v.isFirstResponder {
+            v.resignFirstResponder()
+        }
+    }
+}
+
 // MARK: - 主界面
 
 struct ContentView: View {
@@ -708,6 +821,8 @@ struct ContentView: View {
     @State private var dragY: CGFloat = 0
     @State private var setupVisible = false
     @State private var ipInput = ""
+    @State private var panelDragY: CGFloat = 0
+    @State private var keyboardOn = false
 
     var body: some View {
         GeometryReader { geo in
@@ -741,10 +856,34 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                 }
 
+                // 工具栏展开时，点画面任意位置直接收起（这一下不往电脑发点击）
+                if panelOpen {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            closePanel()
+                        }
+                }
+
                 if panelOpen {
                     VStack(spacing: 0) {
                         controlPanel
-                            .offset(y: dragY)
+                            .offset(y: panelDragY)
+                            .gesture(
+                                DragGesture(minimumDistance: 6)
+                                    .onChanged { v in
+                                        if v.translation.height < 0 {
+                                            panelDragY = max(v.translation.height, -120)
+                                        }
+                                    }
+                                    .onEnded { v in
+                                        if v.translation.height < -28 {
+                                            closePanel()
+                                        } else {
+                                            withAnimation(.easeOut(duration: 0.18)) { panelDragY = 0 }
+                                        }
+                                    }
+                            )
                         Spacer(minLength: 0)
                     }
                 }
@@ -753,6 +892,17 @@ struct ContentView: View {
                     setupCard
                 }
 
+                // 隐藏的输入框：点了"键盘"就让它成为第一响应者，叫出 iPad 自己的键盘
+                HiddenKeyboard(active: $keyboardOn,
+                               onText: { text in
+                                   if text == "\n" { model.keyTap(vk: 0x0D) }
+                                   else { model.sendText(text) }
+                               },
+                               onDelete: { model.keyTap(vk: 0x08) })
+                    .frame(width: 1, height: 1)
+                    .opacity(0.02)
+                    .allowsHitTesting(false)
+
                 statusBadge
             }
             .ignoresSafeArea()
@@ -760,11 +910,10 @@ struct ContentView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onChange(of: panelOpen) { newValue in
-            // 工具栏自动隐藏：展开后 6 秒没人动就收起来
-            let open = newValue
-            guard open else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-                if panelOpen { withAnimation(.easeOut(duration: 0.22)) { panelOpen = false } }
+            // 工具栏自动隐藏：展开后 20 秒没人动就收起来
+            guard newValue else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
+                if panelOpen { closePanel() }
             }
         }
         .onAppear {
@@ -795,8 +944,15 @@ struct ContentView: View {
         .allowsHitTesting(false)
     }
 
-    // 顶部手势热区：下移到系统通知中心识别带之外，并在顶部显示一条细提示条
-    private var hotZone: some View {
+    private func closePanel() {
+        keyboardOn = false
+        withAnimation(.easeOut(duration: 0.2)) {
+            panelOpen = false
+            panelDragY = 0
+        }
+    }
+
+    // 顶部手势热区：下移到系统通知中心识别带之外，并在顶部显示一条细提示条    private var hotZone: some View {
         ZStack(alignment: .top) {
             Color.white.opacity(0.001)
             if !panelOpen {
@@ -854,15 +1010,21 @@ struct ContentView: View {
             .pickerStyle(.segmented)
 
             HStack(spacing: 10) {
-                panelButton(icon: "bolt.slash", title: "断开") {
+                panelButton(icon: "bolt.slash", title: "断开", active: false) {
                     model.disconnect()
-                    withAnimation { panelOpen = false }
+                    closePanel()
                 }
-                panelButton(icon: "keyboard", title: "键盘") {}
-                panelButton(icon: "wand.and.stars", title: "画质") {}
-                panelButton(icon: "gear", title: "设置") {
+                panelButton(icon: "keyboard", title: "键盘", active: keyboardOn) {
+                    keyboardOn.toggle()
+                }
+                panelButton(icon: "rectangle.on.rectangle", title: "回桌面", active: false) {
+                    model.showDesktop()
+                    closePanel()
+                }
+                panelButton(icon: "gear", title: "设置", active: false) {
                     ipInput = model.hostIP
                     withAnimation { setupVisible = true }
+                    closePanel()
                 }
             }
         }
@@ -874,7 +1036,8 @@ struct ContentView: View {
         .padding(.horizontal, 40)
     }
 
-    private func panelButton(icon: String, title: String, action: @escaping () -> Void) -> some View {
+    private func panelButton(icon: String, title: String, active: Bool = false,
+                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon)
@@ -882,10 +1045,10 @@ struct ContentView: View {
                 Text(title)
                     .font(.system(size: 11))
             }
-            .foregroundColor(.white.opacity(0.86))
+            .foregroundColor(active ? .white : .white.opacity(0.86))
             .frame(maxWidth: .infinity)
             .frame(height: 52)
-            .background(Color.white.opacity(0.08))
+            .background(active ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.08))
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
     }
