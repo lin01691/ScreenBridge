@@ -823,6 +823,7 @@ struct ContentView: View {
     @State private var ipInput = ""
     @State private var panelDragY: CGFloat = 0
     @State private var keyboardOn = false
+    @State private var kbHeight: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -890,6 +891,7 @@ struct ContentView: View {
 
                 if setupVisible {
                     setupCard
+                        .offset(y: kbHeight > 0 ? -180 : 0)
                 }
 
                 // 隐藏的输入框：点了"键盘"就让它成为第一响应者，叫出 iPad 自己的键盘
@@ -903,17 +905,45 @@ struct ContentView: View {
                     .opacity(0.02)
                     .allowsHitTesting(false)
 
+                // 键盘右上角的关闭按钮：只有点它才会收起键盘
+                if keyboardOn && kbHeight > 0 {
+                    Button {
+                        keyboardOn = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 36, height: 36)
+                            .background(Color.black.opacity(0.62))
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                    }
+                    .position(x: geo.size.width - 32,
+                              y: max(46, geo.size.height - kbHeight - 26))
+                    .zIndex(3)
+                }
+
                 statusBadge
             }
             .ignoresSafeArea()
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        // 键盘弹出时不改变画面尺寸（画面不许缩放/位移，只是键盘叠在下方）
+        .ignoresSafeArea(.keyboard)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let screenH = UIScreen.main.bounds.height
+            kbHeight = end.minY >= screenH - 1 ? 0 : end.height
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            kbHeight = 0
+        }
         .onChange(of: panelOpen) { newValue in
-            // 工具栏自动隐藏：展开后 20 秒没人动就收起来
+            // 工具栏自动隐藏：展开后 20 秒没人动就收起来（键盘开着时不动它）
             guard newValue else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
-                if panelOpen { closePanel() }
+                if panelOpen && !keyboardOn { closePanel() }
             }
         }
         .onAppear {
@@ -945,7 +975,6 @@ struct ContentView: View {
     }
 
     private func closePanel() {
-        keyboardOn = false
         withAnimation(.easeOut(duration: 0.2)) {
             panelOpen = false
             panelDragY = 0
@@ -1013,6 +1042,7 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 panelButton(icon: "bolt.slash", title: "断开", active: false) {
                     model.disconnect()
+                    keyboardOn = false
                     closePanel()
                 }
                 panelButton(icon: "keyboard", title: "键盘", active: keyboardOn) {
@@ -1020,10 +1050,12 @@ struct ContentView: View {
                 }
                 panelButton(icon: "rectangle.on.rectangle", title: "回桌面", active: false) {
                     model.showDesktop()
+                    keyboardOn = false
                     closePanel()
                 }
                 panelButton(icon: "gear", title: "设置", active: false) {
                     ipInput = model.hostIP
+                    keyboardOn = false
                     withAnimation { setupVisible = true }
                     closePanel()
                 }
@@ -1056,9 +1088,23 @@ struct ContentView: View {
 
     private var setupCard: some View {
         VStack(spacing: 18) {
-            Text("连接电脑")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundColor(.white)
+            ZStack {
+                Text("连接电脑")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                HStack {
+                    Spacer()
+                    Button {
+                        keyboardOn = false
+                        withAnimation { setupVisible = false }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                    .padding(.top, -4)
+                }
+            }
 
             TextField("电脑局域网 IP，如 192.168.1.20", text: $ipInput)
                 .keyboardType(.numbersAndPunctuation)
