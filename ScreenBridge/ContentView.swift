@@ -952,7 +952,8 @@ struct ContentView: View {
         }
     }
 
-    // 顶部手势热区：下移到系统通知中心识别带之外，并在顶部显示一条细提示条    private var hotZone: some View {
+    // 顶部手势热区：下移到系统通知中心识别带之外，并在顶部显示一条细提示条
+    private var hotZone: some View {
         ZStack(alignment: .top) {
             Color.white.opacity(0.001)
             if !panelOpen {
