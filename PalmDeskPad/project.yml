@@ -1,0 +1,78 @@
+name: PalmDeskPad
+options:
+  bundleIdPrefix: com.palmdesk
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  PalmDeskPad:
+    type: application
+    platform: iOS
+    sources:
+      - PalmDeskPad
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.palmdesk.ios
+        PRODUCT_NAME: PalmDesk
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+    info:
+      path: PalmDeskPad/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDisplayName: 掌屏
+        CFBundleName: PalmDesk
+        CFBundleShortVersionString: "1.3"
+        CFBundleVersion: "3"
+        LSRequiresIPhoneOS: true
+        MinimumOSVersion: "15.0"
+        UIDeviceFamily:
+          - 1
+          - 2
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortraitUpsideDown
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortraitUpsideDown
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles:
+              - Icon-60
+              - Icon-76
+              - Icon-83.5
+        CFBundleIcons~ipad:
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles:
+              - Icon-60
+              - Icon-76
+              - Icon-83.5
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 掌屏需要连接同一局域网内的电脑，用于屏幕画面与键鼠指令传输。
+        NSCameraUsageDescription: 掌屏需要使用相机扫描电脑端二维码完成配对。
+        NSMicrophoneUsageDescription: 掌屏在扫描配对或录屏时需要访问麦克风。
+        NSPhotoLibraryAddUsageDescription: 掌屏需要把远程截图保存到你的相册。
+        UIRequiredDeviceCapabilities:
+          - arm64
+        ITSAppUsesNonExemptEncryption: false
