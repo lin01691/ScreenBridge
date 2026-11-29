@@ -39,7 +39,7 @@ workflows:
             build
       - name: Package ipa
         script: |
-          APP="build/Build/Products/Release-iphoneos/${SCHEME}.app"
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
           /usr/libexec/PlistBuddy -c "Add :CFBundleIconName string AppIcon" "$APP/Info.plist" || /usr/libexec/PlistBuddy -c "Set :CFBundleIconName AppIcon" "$APP/Info.plist"
           rm -rf Payload ScreenBridge-unsigned.ipa
           mkdir -p Payload
@@ -49,7 +49,7 @@ workflows:
           ls -lh ScreenBridge-unsigned.ipa
           echo "--- 资源 ---"
           ls -l "Payload/${SCHEME}.app" | head -20
-          lipo -info "Payload/${SCHEME}.app/${SCHEME}" || true
+          lipo -info "Payload/$NAME/$NAME" || true
     artifacts:
       - ScreenBridge-unsigned.ipa
 
@@ -86,7 +86,7 @@ workflows:
       - name: Package ipa
         script: |
           cd PalmDeskPad
-          APP="build/Build/Products/Release-iphoneos/${SCHEME}.app"
+          APP=$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)
           rm -rf Payload PalmDesk-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP" Payload/
@@ -94,8 +94,8 @@ workflows:
           echo "--- ipa ---"
           ls -lh PalmDesk-unsigned.ipa
           echo "--- bundle ---"
-          ls -l "Payload/${SCHEME}.app" | head -25
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "Payload/${SCHEME}.app/Info.plist" || true
-          lipo -info "Payload/${SCHEME}.app/${SCHEME}" || true
+          ls -l Payload/
+          NAME=$(basename "$APP" .app); echo "bundle=$NAME"; /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "Payload/$NAME/Info.plist" || true
+          lipo -info "Payload/$NAME/$NAME" || true
     artifacts:
       - PalmDeskPad/PalmDesk-unsigned.ipa
