@@ -24,6 +24,7 @@ final class StreamModel: ObservableObject {
     @Published var zoom: CGFloat = 1        // 屏幕缩放倍数（本地放大，不发给电脑）
     @Published var zoomOffset: CGSize = .zero
     @Published var hasVideo = false         // 收到第一帧之前用"连接中"占位，避免黑屏闪烁
+    @Published var touchInfo = "—"          // 调试用：最近一次触摸的落点/手势
 
     let player = H264Player()
     let receiver = StreamReceiver()
@@ -262,7 +263,7 @@ func videoRect(for size: CGSize, video: CGSize,
     return CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
 }
 
-final class TouchCatcher: UIView {
+final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
     weak var model: StreamModel?
     var onTogglePanel: (() -> Void)?
 
@@ -304,10 +305,83 @@ final class TouchCatcher: UIView {
     private var pinchMoved = false
     private var pinchStartAt: TimeInterval = 0
 
+    // 缩放/平移交给系统手势识别器（比手写 touches 判定稳，阈值不会吃掉小幅度捏合）
+    private var gPinchStartZoom: CGFloat = 1
+    private var gPinchStartOffset: CGSize = .zero
+    private var gPanStartOffset: CGSize = .zero
+    private var gPanLastTranslation: CGPoint = .zero
+    private var gPinchActive = false
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         backgroundColor = .clear
+
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.delegate = self
+        pinch.cancelsTouchesInView = false
+        addGestureRecognizer(pinch)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        pan.delegate = self
+        pan.cancelsTouchesInView = false
+        addGestureRecognizer(pan)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
+        guard let model else { return }
+        switch g.state {
+        case .began:
+            gPinchStartZoom = model.zoom
+            gPinchStartOffset = model.zoomOffset
+            pinchMoved = true
+            gPinchActive = true
+        case .changed:
+            // scale 放大 1.3 倍指数，手指捏合幅度小也能明显看出缩放
+            let ratio = pow(max(g.scale, 0.02), 1.3)
+            model.setZoom(gPinchStartZoom * ratio,
+                          offset: gPinchStartOffset,
+                          bounds: bounds.size, video: model.player.videoSize)
+            model.touchInfo = String(format: "捏合 %.2fx → 缩放 %.2fx", g.scale, model.zoom)
+        default:
+            gPinchActive = false
+            break
+        }
+    }
+
+    @objc private func handleTwoFingerPan(_ g: UIPanGestureRecognizer) {
+        guard let model else { return }
+        switch g.state {
+        case .began:
+            gPanStartOffset = model.zoomOffset
+            gPanLastTranslation = .zero
+        case .changed:
+            let t = g.translation(in: self)
+            let d = CGPoint(x: t.x - gPanLastTranslation.x, y: t.y - gPanLastTranslation.y)
+            if model.zoom > 1.02 {
+                // 增量平移：不依赖手势开始的基准，捏合结束后接着拖也不会跳
+                if !gPinchActive && (abs(d.x) > 0.4 || abs(d.y) > 0.4) {
+                    model.setZoom(model.zoom,
+                                  offset: CGSize(width: model.zoomOffset.width + d.x,
+                                                 height: model.zoomOffset.height + d.y),
+                                  bounds: bounds.size, video: model.player.videoSize)
+                    model.touchInfo = String(format: "双指平移 偏移 %.0f,%.0f", model.zoomOffset.width, model.zoomOffset.height)
+                }
+            } else {
+                // 没放大时，两指上下滑 = 滚轮（捏合过程中不要误发滚轮）
+                if !gPinchActive && abs(d.y) > 2 { model.scroll(Float(-d.y / 3)) }
+            }
+            gPanLastTranslation = t
+        default:
+            break
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -433,29 +507,8 @@ final class TouchCatcher: UIView {
         }
 
         if pinchActive {
-            let all = (event?.allTouches ?? touches).filter { $0.phase != .ended && $0.phase != .cancelled }
-            guard all.count >= 2 else { return }
-            let pts = all.map { $0.location(in: self) }
-            let mid = CGPoint(x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2)
-            let dist = max(hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y), 1)
-            let ratio = dist / pinchStartDist
-            let delta = CGSize(width: mid.x - pinchStartMid.x, height: mid.y - pinchStartMid.y)
-            if abs(ratio - 1) > 0.06 || abs(delta.width) > 12 || abs(delta.height) > 12 {
-                pinchMoved = true
-            }
-
-            if model.zoom > 1.02 || abs(ratio - 1) > 0.06 {
-                // 捏合优先：缩放围绕双指中心
-                let newZoom = pinchStartZoom * ratio
-                model.setZoom(newZoom, offset: CGSize(width: pinchStartOffset.width + delta.width,
-                                                      height: pinchStartOffset.height + delta.height),
-                              bounds: bounds.size, video: model.player.videoSize)
-            } else {
-                // 两指同向滑动且未缩放：仍然当滚轮用
-                let dy = lastMid.y - mid.y
-                if abs(dy) > 0.5 { model.scroll(Float(dy / 3)) }
-            }
-            lastMid = mid
+            // 缩放/平移全部交给 UIPinchGestureRecognizer 和双指 UIPanGestureRecognizer，
+            // 这里只负责"手势期间不要往电脑发单击/拖动"，避免两套逻辑互相打架
             return
         }
 
@@ -534,8 +587,8 @@ final class TouchCatcher: UIView {
                     model.mouseButton(false, right: true)
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
-                // 缩放太小就回弹到原始大小
-                if model.zoom < 1.12 {
+                // 只有几乎没放大（<1.02）才回到原始大小，避免手一松就弹回去
+                if model.zoom < 1.02 {
                     withAnimation(.easeOut(duration: 0.2)) { model.setZoom(1, offset: .zero, bounds: bounds.size, video: model.player.videoSize) }
                 }
             }
@@ -657,14 +710,17 @@ struct CursorLayer: View {
         let y = rect.minY + cursor.y * rect.height
         ZStack {
             Circle()
-                .fill(Color.white.opacity(0.16))
-                .frame(width: 26, height: 26)
+                .fill(Color.white.opacity(0.10))
+                .frame(width: 54, height: 54)
             Circle()
-                .stroke(Color.white.opacity(0.92), lineWidth: 1.6)
-                .frame(width: 26, height: 26)
+                .fill(Color.black.opacity(0.55))
+                .frame(width: 44, height: 44)
+            Circle()
+                .stroke(Color.white.opacity(0.95), lineWidth: 2.4)
+                .frame(width: 44, height: 44)
             Circle()
                 .fill(Color.white)
-                .frame(width: 4, height: 4)
+                .frame(width: 8, height: 8)
         }
         .position(x: x, y: y)
         .allowsHitTesting(false)
@@ -932,6 +988,19 @@ struct ContentView: View {
                     .position(x: usableSize.width - 32,
                               y: max(46, usableSize.height - 26))
                     .zIndex(3)
+                }
+
+                if model.zoom > 1.02 {
+                    Text(String(format: "×%.1f", model.zoom))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.45))
+                        .clipShape(Capsule())
+                        .position(x: 46, y: max(56, usableSize.height - 34))
+                        .allowsHitTesting(false)
+                        .zIndex(2)
                 }
 
                 statusBadge
