@@ -1335,6 +1335,8 @@ window.__PDB = {
                             lw: layoutW, lh: layoutH, cv: !!baseCv }; }
 };
 /*PD_HOOK_END*/
+
+
 /* 声音：电脑扬声器回环 → 16k 单声道 PCM，这里按块排队播放 */
 var AUD = { ctx: null, gain: null, on: false, nextAt: 0, base64Count: 0,
             vol: (typeof DB.prefs.vol === 'number' ? Math.max(0, Math.min(1, DB.prefs.vol)) : 1) };
@@ -14440,6 +14442,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 
 
 
+
+
 <!--PD_H264_START-->
 <script>
 /* 掌屏 PalmDesk —— H264(NVENC) 视频通道前端补丁
@@ -14455,7 +14459,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   if (window.PD_V) return;
 
   var V = { on: false, dev: null, code: null, sock: null, dec: null, conf: false,
-            sps: null, pps: null, ts: 0, fps: 60, frames: 0, errs: 0, retry: 0, lastErr: 0 };
+            sps: null, pps: null, ts: 0, fps: 60, frames: 0, errs: 0, retry: 0, lastErr: 0,
+            au: 0, drop: 0, dec: 0, dErr: 0, lk: '', le: '', ask: 0 };
   window.PD_V = V;
 
   var pv = document.createElement('canvas'), pvx = pv.getContext('2d', { alpha: false });
@@ -14559,18 +14564,32 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
   function onBin(ev) {
     var buf;
     try { buf = new Uint8Array(ev.data); } catch (e) { return; }
+    V.au++;
     var nals = nalsOf(buf);
+    var ty = '', q;
+    for (q = 0; q < nals.length; q++) ty += nals[q].type + '.';
+    if (ty.length > 24) ty = ty.slice(0, 24);
+    V.lk = nals.length + ':' + ty;
     if (!nals.length) return;
     if (!V.conf) { if (!configure(nals)) return; }
     var isKey = false, i;
     for (i = 0; i < nals.length; i++) { if (nals[i].type === 5) { isKey = true; break; } }
-    if (!isKey && V.frames === 0) return;
+    if (!isKey && V.frames === 0) {
+      V.drop++;
+      /* 还没出过画面：向服务端要完整帧（会重启编码器，下一个 AU 必是 IDR） */
+      if (Date.now() - V.ask > 1200) {
+        V.ask = Date.now();
+        try { if (V.sock && V.sock.readyState === 1) V.sock.send(JSON.stringify({ t: 'full' })); } catch (e) {}
+      }
+      return;
+    }
     var data = toAvcc(nals);
     if (!data) return;
     V.ts += Math.round(1000 / V.fps);
     try {
+      V.decN = (V.decN || 0) + 1;
       V.dec.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: V.ts, data: data }));
-    } catch (e) { V.errs++; }
+    } catch (e) { V.errs++; V.dErr++; V.le = String((e && e.message) || e); }
   }
 
   function normHost(h) {
@@ -14640,7 +14659,8 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
           var q = 'st=' + encodeURIComponent('conn=' + i2.conn + ' vid=' + V.on + ' conf=' + V.conf +
                     ' frames=' + V.frames + ' errs=' + V.errs + ' jsErr=' + (window.__pdErr || 0) +
                     ' did=' + (window.__pdC || '-') + ' fw=' + i2.fw + ' fh=' + i2.fh +
-                    ' lw=' + i2.lw + ' lh=' + i2.lh + ' base=' + i2.cv + ' pv=' + pv.width + 'x' + pv.height);
+                    ' lw=' + i2.lw + ' lh=' + i2.lh + ' base=' + i2.cv + ' pv=' + pv.width + 'x' + pv.height +
+                    ' au=' + V.au + ' drop=' + V.drop + ' dec=' + (V.decN || 0) + ' dErr=' + V.dErr + ' lk=' + V.lk + ' le=' + V.le);
           fetch('/report?' + q);
         } catch (e) {}
       }, 1500);
