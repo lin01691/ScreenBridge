@@ -30,7 +30,7 @@ targets:
       path: ScreenBridge/Info.plist
       properties:
         CFBundleDisplayName: ScreenBridge
-        CFBundleShortVersionString: "1.0"
+        CFBundleShortVersionString: "1.0.9"
         CFBundleVersion: "1"
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
