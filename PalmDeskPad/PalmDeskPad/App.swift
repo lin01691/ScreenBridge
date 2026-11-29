@@ -118,7 +118,8 @@ final class WebViewController: UIViewController, WKUIDelegate, WKNavigationDeleg
             return
         }
 
-        if let s = LocalServer(port: serverPort, html: data), s.start() {
+        let s = LocalServer(port: serverPort, html: data)
+        if s.start() {
             server = s
             // 等一个极短的瞬间让 listener 就绪，再发请求
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
