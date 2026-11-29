@@ -296,6 +296,12 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
     private var touchLongPressTimer: Timer?
     private var touchRightClicked = false
 
+    // 延迟按下：单指点按要等 80ms，确认不是双指捏合才真正发 down。
+    // 否则两指捏合时第一根手指会被电脑当成一次点击，连续捏合就会在任务栏上点出一堆窗口。
+    private var pendingDownTimer: Timer?
+    private var downSent = false
+    private var multiTouch = false
+
     // 指针模式（触控板）的长按拖动 / 长按右键
     private var longPressTimer: Timer?
     private var rightClickTimer: Timer?
@@ -408,6 +414,10 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
             pinchActive = false
             scrolling = false
             dragging = false
+            multiTouch = true
+            pendingDownTimer?.invalidate()
+            pendingDownTimer = nil
+            if downSent { model.pointer(.cancel, at: model.cursor); downSent = false }
             threeStartY = touches.first!.location(in: self).y
             return
         }
@@ -416,11 +426,15 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
             // 双指：开始记录缩放/平移基准
             let pts = all.map { $0.location(in: self) }
             let mid = CGPoint(x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2)
-            // 上一根手指可能已经按下左键，先抬起，不然电脑端左键会一直粘着（后续点击/双击全乱）
-            if !pinchActive && model.mode == .touch {
-                model.pointer(.up, at: normalize(pts[0]))
-            }
+            // 双指手势期间绝不产生点击：取消还没生效的按下；已经按下的则松键（cancel）
+            multiTouch = true
+            pendingDownTimer?.invalidate()
+            pendingDownTimer = nil
             touchLongPressTimer?.invalidate()
+            if downSent {
+                model.pointer(.cancel, at: normalize(pts[0]))
+                downSent = false
+            }
             touchMovedEnough = false
             pinchActive = true
             scrolling = false
@@ -448,20 +462,33 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
             touchDownPoint = p
             touchMovedEnough = false
             touchRightClicked = false
+            multiTouch = false
+            downSent = false
             touchLongPressTimer?.invalidate()
             // 按住不动 0.7 秒 = 右键菜单（跟 iPad 上长按呼出菜单一致）
             touchLongPressTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
                 guard let self, let m = self.model else { return }
-                if self.touchMovedEnough || self.touchRightClicked { return }
+                if self.touchMovedEnough || self.touchRightClicked || self.multiTouch { return }
                 self.touchRightClicked = true
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                m.pointer(.up, at: self.normalize(self.touchDownPoint))
+                self.pendingDownTimer?.invalidate()
+                if self.downSent {
+                    m.pointer(.up, at: self.normalize(self.touchDownPoint))
+                    self.downSent = false
+                }
                 m.mouseButton(true, right: true)
                 m.mouseButton(false, right: true)
             }
             let n = normalize(p)
             model.cursor = n
-            model.pointer(.down, at: n)
+            // 先等 80ms：确认不是"双指捏合的第一根手指"再按下，避免捏合被当成点击
+            pendingDownTimer?.invalidate()
+            let pt = p
+            pendingDownTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) { [weak self] _ in
+                guard let self, let m = self.model, !self.multiTouch, !self.downSent else { return }
+                self.downSent = true
+                m.pointer(.down, at: self.normalize(pt))
+            }
         }
 
         if model.mode == .trackpad {
@@ -533,6 +560,7 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
             return
 
         case .touch:
+            if multiTouch { return }   // 双指手势进行中，不当作拖动
             // 手指抖动不该被当成拖动：走出 8pt 死区之前一律不发移动，
             // 这样"点一下"和"双击"落点完全一致，Windows 才会认成双击。
             if !touchMovedEnough {
@@ -540,6 +568,13 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
                 if dist < 8 { return }
                 touchMovedEnough = true
                 touchLongPressTimer?.invalidate()
+                // 按下还没真正发出去（80ms 等待期内就开始拖了）→ 立刻补按下，直接进入拖动
+                pendingDownTimer?.invalidate()
+                pendingDownTimer = nil
+                if !downSent {
+                    downSent = true
+                    model.pointer(.down, at: normalize(touchDownPoint))
+                }
             }
             let n = normalize(p)
             model.cursor = n
@@ -581,6 +616,8 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
         if pinchActive {
             if remaining.isEmpty {
                 pinchActive = false
+                multiTouch = false
+                downSent = false
                 // 双指轻点 = 右键（跟掌屏一致）
                 if !pinchMoved && CACurrentMediaTime() - pinchStartAt < 0.35 {
                     model.mouseButton(true, right: true)
@@ -605,12 +642,33 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
 
         case .touch:
             touchLongPressTimer?.invalidate()
+            pendingDownTimer?.invalidate()
+            pendingDownTimer = nil
             if touchRightClicked {
                 touchRightClicked = false
+                downSent = false
+                multiTouch = false
+                touchMovedEnough = false
+                return
+            }
+            if multiTouch {
+                // 双指手势收尾：全程不产生任何点击，绝不能在这里补一次 down/up
+                multiTouch = false
+                downSent = false
+                touchMovedEnough = false
+                return
+            }
+            if !downSent {
+                // 80ms 内就抬手 = 快速点一下：补一次完整点击（按下点与抬起点同一像素）
+                let n = normalize(touchDownPoint)
+                model.pointer(.down, at: n)
+                model.pointer(.up, at: n)
+                touchMovedEnough = false
                 return
             }
             // 抬手时用"按下点"的坐标，保证按下/抬起是同一像素（双击才能命中）
             model.pointer(.up, at: touchMovedEnough ? model.cursor : normalize(touchDownPoint))
+            downSent = false
             touchMovedEnough = false
 
         case .trackpad:
@@ -630,7 +688,7 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
                 draggingNow = false
                 return
             }
-            if traveled < 8 && dt < 0.35 {
+            if traveled < 8 && dt < 0.35 && !multiTouch {
                 model.pointer(.down, at: model.cursor)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
                     model.pointer(.up, at: model.cursor)
@@ -640,6 +698,10 @@ final class TouchCatcher: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        pendingDownTimer?.invalidate()
+        pendingDownTimer = nil
+        downSent = false
+        multiTouch = false
         model?.pointer(.cancel, at: model?.cursor ?? .zero)
         penActive = false
         scrolling = false
