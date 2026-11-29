@@ -923,8 +923,6 @@ function loadDB(){
 }
 function saveDB(){
   try{ localStorage.setItem(KEY, JSON.stringify(DB)); }catch(e){}
-  /* iOS 壳里再镜像一份到系统偏好，localStorage 万一被清还能捞回来 */
-  try{ if(window.palmBridgePush) window.palmBridgePush(); }catch(e){}
 }
 loadDB();
 /* 老版本存过 mouseMode:'pad'（虚拟鼠标盘）：盘已下线，统一回落到指针模式 */
@@ -1323,6 +1321,20 @@ var baseCv = null, baseCtx = null, baseReady = false, pendingPatch = null;
    画面在手机上的大小和位置都不跟着变，只变清晰度，不会一跳一跳 */
 var layoutW = 0, layoutH = 0;
 var lastFullAsk = 0;
+/*PD_HOOK_START*/
+window.__PDB = {
+  conn: function(){ return connected; },
+  dev: function(){ return curDev; },
+  code: function(){ return pairCode; },
+  host: function(){ return (curDev && curDev.host) || ''; },
+  enter: function(host, code){ doConnect({ name: '调试电脑', host: host }, code); },
+  send: function(o){ send(o); },
+  setFrame: function(w, h){ frameW = w; frameH = h; if(!layoutW){ layoutW = w; layoutH = h; } },
+  paint: function(src){ paint(src); },
+  info: function(){ return { conn: connected, dev: curDev, code: pairCode, fw: frameW, fh: frameH,
+                            lw: layoutW, lh: layoutH, cv: !!baseCv }; }
+};
+/*PD_HOOK_END*/
 /* 声音：电脑扬声器回环 → 16k 单声道 PCM，这里按块排队播放 */
 var AUD = { ctx: null, gain: null, on: false, nextAt: 0, base64Count: 0,
             vol: (typeof DB.prefs.vol === 'number' ? Math.max(0, Math.min(1, DB.prefs.vol)) : 1) };
@@ -14425,42 +14437,218 @@ function findAlignmentPattern(matrix, alignmentPatternQuads, topRight, topLeft, 
 /***/ })
 /******/ ])["default"];
 });</script>
+
+
+
+<!--PD_H264_START-->
 <script>
-/* ===== 设备记忆：iOS 壳原生持久化兜底 =====
-   页面用 http://127.0.0.1 源加载，localStorage 正常持久；
-   万一被系统清理或换源，再从壳的 NSUserDefaults 里拉回一份。 */
-(function(){
-  function bridge(){
-    try{
-      return (window.webkit && window.webkit.messageHandlers &&
-              window.webkit.messageHandlers.palmStore) || null;
-    }catch(e){ return null; }
-  }
-  window.palmBridgePush = function(){
-    var b = bridge(); if(!b) return;
-    try{ b.postMessage(JSON.stringify(DB)); }catch(e){}
-  };
-  window.palmDBPull = function(json){
-    try{
-      if(!json || typeof json !== 'object') return;
-      var remote = (json.devices && json.devices.length) ? json.devices : null;
-      if((!DB.devices || !DB.devices.length) && remote){
-        DB.devices = remote;
-        if(json.history && json.history.length) DB.history = json.history;
-        for(var k in (json.prefs || {})){ DB.prefs[k] = json.prefs[k]; }
-        if(typeof renderDevices === 'function') renderDevices();
-        try{ localStorage.setItem(KEY, JSON.stringify(DB)); }catch(e){}
-        if(typeof toast === 'function') toast('已恢复上次添加的电脑');
-      }else{
-        window.palmBridgePush();
+/* 掌屏 PalmDesk —— H264(NVENC) 视频通道前端补丁
+   思路：控制连接照旧走 JPEG 兜底，另开一条 ws?st=video 拿 H.264 AnnexB，
+       用 WebCodecs VideoDecoder 硬解（iPad/Chrome 都是 VideoToolbox/GPU 解码），
+       解出的帧喂给原页面内部的 paint()，缩放平移逻辑原样复用。
+   页面内部变量被主 IIFE 封闭，因此通过 patch_index.py 注入的 window.__PDB 桥接访问。
+   不支持 WebCodecs 的环境整段不生效，自动保持原 JPEG 通路。 */
+(function () {
+  var P = window.__PDB;
+  if (!P) { console.warn('[palm] 缺少页面桥接 __PDB'); return; }
+  if (typeof window.VideoDecoder !== 'function') { console.log('[palm] 无 WebCodecs，使用 JPEG'); return; }
+  if (window.PD_V) return;
+
+  var V = { on: false, dev: null, code: null, sock: null, dec: null, conf: false,
+            sps: null, pps: null, ts: 0, fps: 60, frames: 0, errs: 0, retry: 0, lastErr: 0 };
+  window.PD_V = V;
+
+  var pv = document.createElement('canvas'), pvx = pv.getContext('2d', { alpha: false });
+
+  function hex2(v) { return ('0' + (v || 0).toString(16)).slice(-2); }
+
+  function nalsOf(buf) {
+    var starts = [], n = buf.length, i = 0;
+    for (i = 0; i + 3 < n; i++) {
+      if (buf[i] === 0 && buf[i + 1] === 0) {
+        if (buf[i + 2] === 1) { starts.push([i, 3]); i += 2; }
+        else if (buf[i + 2] === 0 && buf[i + 3] === 1) { starts.push([i, 4]); i += 3; }
       }
-    }catch(e){}
-  };
-  setTimeout(function(){
-    var b = bridge(); if(!b) return;
-    try{ b.postMessage('{"op":"pull"}'); }catch(e){}
-  }, 250);
+    }
+    var out = [], k;
+    for (k = 0; k < starts.length; k++) {
+      var s = starts[k][0] + starts[k][1];
+      var e = (k + 1 < starts.length) ? starts[k + 1][0] : n;
+      if (e > s) out.push({ type: buf[s] & 0x1f, data: buf.subarray(s, e) });
+    }
+    return out;
+  }
+
+  function buildAvcc(sps, pps) {
+    var b = new Uint8Array(11 + sps.length + pps.length);
+    b[0] = 1; b[1] = sps[1]; b[2] = sps[2]; b[3] = sps[3];
+    b[4] = 0xFF; b[5] = 0xE1;
+    b[6] = (sps.length >> 8) & 0xff; b[7] = sps.length & 0xff;
+    b.set(sps, 8);
+    var p = 8 + sps.length;
+    b[p] = 1;
+    b[p + 1] = (pps.length >> 8) & 0xff; b[p + 2] = pps.length & 0xff;
+    b.set(pps, p + 3);
+    return b;
+  }
+
+  function toAvcc(nals) {
+    var total = 0, i, n;
+    for (i = 0; i < nals.length; i++) {
+      if (nals[i].type === 9 || nals[i].type === 7 || nals[i].type === 8) continue;
+      total += 4 + nals[i].data.length;
+    }
+    if (!total) return null;
+    var out = new Uint8Array(total), off = 0;
+    for (i = 0; i < nals.length; i++) {
+      if (nals[i].type === 9 || nals[i].type === 7 || nals[i].type === 8) continue;
+      n = nals[i].data.length;
+      out[off++] = (n >>> 24) & 255; out[off++] = (n >>> 16) & 255;
+      out[off++] = (n >>> 8) & 255; out[off++] = n & 255;
+      out.set(nals[i].data, off); off += n;
+    }
+    return out;
+  }
+
+  function onFrame(frame) {
+    try {
+      var fw = frame.displayWidth, fh = frame.displayHeight;
+      if (!fw || !fh) return;
+      if (pv.width !== fw || pv.height !== fh) { pv.width = fw; pv.height = fh; }
+      pvx.drawImage(frame, 0, 0);
+      V.frames++;
+      P.setFrame(fw, fh);
+      P.paint(pv);
+    } catch (e) {
+      V.errs++;
+    } finally {
+      try { frame.close(); } catch (e) {}
+    }
+  }
+
+  function configure(nals) {
+    var sps = null, pps = null, i;
+    for (i = 0; i < nals.length; i++) {
+      if (nals[i].type === 7) sps = nals[i].data;
+      if (nals[i].type === 8) pps = nals[i].data;
+    }
+    if (!sps || !pps) return false;
+    V.sps = sps; V.pps = pps;
+    var codec = 'avc1.' + hex2(sps[1]) + hex2(sps[2]) + hex2(sps[3]);
+    try {
+      if (V.dec) { try { V.dec.close(); } catch (e) {} }
+      V.dec = new VideoDecoder({
+        output: onFrame,
+        error: function (e) {
+          V.errs++; V.lastErr = Date.now(); V.conf = false;
+          console.warn('[palm] 解码错误', e);
+          try { if (V.sock) V.sock.close(); } catch (x) {}
+        }
+      });
+      V.dec.configure({ codec: codec, description: buildAvcc(sps, pps), optimizeForLatency: true });
+      V.conf = true; V.ts = 0;
+      console.log('[palm] H264 已启用 ' + codec + ' 参数集 ' + (sps.length + pps.length) + 'B');
+      return true;
+    } catch (e) {
+      console.warn('[palm] configure 失败', e);
+      V.conf = false;
+      return false;
+    }
+  }
+
+  function onBin(ev) {
+    var buf;
+    try { buf = new Uint8Array(ev.data); } catch (e) { return; }
+    var nals = nalsOf(buf);
+    if (!nals.length) return;
+    if (!V.conf) { if (!configure(nals)) return; }
+    var isKey = false, i;
+    for (i = 0; i < nals.length; i++) { if (nals[i].type === 5) { isKey = true; break; } }
+    if (!isKey && V.frames === 0) return;
+    var data = toAvcc(nals);
+    if (!data) return;
+    V.ts += Math.round(1000 / V.fps);
+    try {
+      V.dec.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: V.ts, data: data }));
+    } catch (e) { V.errs++; }
+  }
+
+  function normHost(h) {
+    h = (h || '').trim().replace(/^https?:\/\//, '').replace(/\/$/, '');
+    if (h && !/:\d+$/.test(h)) h += ':8899';
+    return h;
+  }
+
+  function start(dev, code) {
+    stop();
+    V.dev = dev; V.code = code; V.frames = 0; V.conf = false; V.ts = 0;
+    var host = normHost(dev.host);
+    var url = 'ws://' + host + '/?pw=' + encodeURIComponent(code) + '&st=video';
+    var s;
+    try { s = new WebSocket(url); } catch (e) { return; }
+    s.binaryType = 'arraybuffer';
+    V.sock = s;
+    s.onopen = function () {
+      V.on = true; V.retry = 0;
+      try { P.send({ t: 'cfg', fps: 60 }); } catch (e) {}
+      console.log('[palm] 视频通道已连接 ' + host);
+    };
+    s.onmessage = onBin;
+    s.onclose = function () { V.on = false; V.conf = false; };
+    s.onerror = function () { V.on = false; };
+  }
+
+  function stop() {
+    V.on = false; V.conf = false;
+    try { if (V.sock) V.sock.close(); } catch (e) {}
+    V.sock = null;
+    try { if (V.dec) V.dec.close(); } catch (e) {}
+    V.dec = null;
+  }
+
+  /* 500ms 监护：连着就拉起视频通道，断开就收掉，断了自动重连 */
+  setInterval(function () {
+    var conn = P.conn(), dev = P.dev();
+    if (!conn || !dev) { if (V.on || V.sock) stop(); V.dev = null; return; }
+    if (V.dev !== dev) { start(dev, P.code()); return; }
+    if (!V.on && (!V.sock || V.sock.readyState > 1)) {
+      if (V.errs > 6 && Date.now() - V.lastErr < 3000) return;
+      if (V.sock && V.sock.readyState === 0) return;
+      V.retry++;
+      if (V.retry > 40) return;
+      start(dev, V.code);
+    }
+  }, 500);
+
+  /* ---- 便捷入口：?host=192.168.3.16:8899&pw=361131 直接连（设备列表丢了也能连） ---- */
+  try {
+    var qs = new URLSearchParams(location.search);
+    window.__pdC = 'init';
+    if (qs.get('host') && qs.get('pw')) {
+      setTimeout(function () {
+        try { window.__pdC = 'go'; P.enter(qs.get('host'), qs.get('pw')); } catch (e) { window.__pdC = 'err:' + e; }
+      }, 400);
+    } else {
+      window.__pdC = 'skip';
+    }
+    if (qs.get('report')) {
+      window.__pdErr = 0;
+      window.addEventListener('error', function () { window.__pdErr++; });
+      setInterval(function () {
+        try {
+          var i2 = P.info();
+          var q = 'st=' + encodeURIComponent('conn=' + i2.conn + ' vid=' + V.on + ' conf=' + V.conf +
+                    ' frames=' + V.frames + ' errs=' + V.errs + ' jsErr=' + (window.__pdErr || 0) +
+                    ' did=' + (window.__pdC || '-') + ' fw=' + i2.fw + ' fh=' + i2.fh +
+                    ' lw=' + i2.lw + ' lh=' + i2.lh + ' base=' + i2.cv + ' pv=' + pv.width + 'x' + pv.height);
+          fetch('/report?' + q);
+        } catch (e) {}
+      }, 1500);
+    }
+  } catch (e) {}
 })();
+
 </script>
+<!--PD_H264_END-->
 </body>
 </html>
