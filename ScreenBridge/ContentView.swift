@@ -342,6 +342,12 @@ final class TouchCatcher: UIView {
             // 双指：开始记录缩放/平移基准
             let pts = all.map { $0.location(in: self) }
             let mid = CGPoint(x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2)
+            // 上一根手指可能已经按下左键，先抬起，不然电脑端左键会一直粘着（后续点击/双击全乱）
+            if !pinchActive && model.mode == .touch {
+                model.pointer(.up, at: normalize(pts[0]))
+            }
+            touchLongPressTimer?.invalidate()
+            touchMovedEnough = false
             pinchActive = true
             scrolling = false
             pinchStartDist = max(hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y), 1)
@@ -827,7 +833,10 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let vRect = videoRect(for: geo.size, video: model.player.videoSize,
+            // 键盘弹出时画面区收缩到键盘上方，画面/触控都按这块区域算坐标
+            let usableH = max(120, geo.size.height - (keyboardOn ? kbHeight : 0))
+            let usableSize = CGSize(width: geo.size.width, height: usableH)
+            let vRect = videoRect(for: usableSize, video: model.player.videoSize,
                                   zoom: model.zoom, offset: model.zoomOffset)
 
             ZStack {
@@ -839,6 +848,8 @@ struct ContentView: View {
                 TouchOverlay(model: model) {
                     withAnimation(.easeOut(duration: 0.22)) { panelOpen.toggle() }
                 }
+                .frame(width: usableSize.width, height: usableSize.height)
+                .position(x: usableSize.width / 2, y: usableSize.height / 2)
 
                 if model.mode == .game {
                     GamePad(model: model)
@@ -918,8 +929,8 @@ struct ContentView: View {
                             .clipShape(Circle())
                             .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 1))
                     }
-                    .position(x: geo.size.width - 32,
-                              y: max(46, geo.size.height - kbHeight - 26))
+                    .position(x: usableSize.width - 32,
+                              y: max(46, usableSize.height - 26))
                     .zIndex(3)
                 }
 
@@ -929,7 +940,7 @@ struct ContentView: View {
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
-        // 键盘弹出时不改变画面尺寸（画面不许缩放/位移，只是键盘叠在下方）
+        // 外层固定拿整屏尺寸（键盘不改变 geo.size），画面实际可视区由 usableH 手动收缩到键盘上方
         .ignoresSafeArea(.keyboard)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
